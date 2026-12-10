@@ -13,7 +13,15 @@
 //! failure never sticks. A waiter that finds nothing (the holder died, or was interrupted) takes
 //! the lease and runs the command itself. No caller waits longer than `NANOCI_WAIT_MAX_SECONDS`
 //! (default 30 minutes); after that it runs without a lease.
+//!
+//! With a remote store (`NANOCI_REMOTE`), a miss first asks the remote for a result. The caller
+//! that takes the local lease then claims the remote lease too, so one process per machine, and
+//! one machine overall, runs the command. If another machine holds the remote lease, the local
+//! holder waits on it (and its local waiters wait on the local lease), then copies the remote
+//! result, or the failure of the flight it watched, into the local store under its own flight.
+//! A remote that cannot be reached is skipped with one warning.
 
+use crate::remote::{Answer, Remote, RemoteLease, Verb};
 use crate::sha256::Digest;
 use crate::store::{Kind, Record, Store};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -24,17 +32,25 @@ use std::time::{Duration, Instant};
 pub const ENV_LEASE_HELD: &str = "NANOCI_LEASE_HELD";
 pub const POLL_FIRST_MS: u64 = 20;
 pub const POLL_MAX_MS: u64 = 250;
+pub const REMOTE_POLL_FIRST_MS: u64 = 100;
+pub const REMOTE_POLL_MAX_MS: u64 = 1000;
 pub const WAIT_MAX_DEFAULT_S: u64 = 30 * 60;
 const LEASE_RECORD_BYTES_MAX: usize = 128;
 
+/// Fields drop in order: the remote lease is released before the local flock.
 pub struct Lease {
+    pub remote: Option<RemoteLease>,
     _file: File,
     pub flight: u64,
 }
 
 pub enum Outcome {
-    /// A stored success, found before or after waiting.
-    Hit { record: Record, waited_ms: u64 },
+    /// A stored success, found before or after waiting; `remote` when it came from the remote.
+    Hit {
+        record: Record,
+        waited_ms: u64,
+        remote: bool,
+    },
     /// The failure of the flight this caller waited on.
     SharedFailure { record: Record, waited_ms: u64 },
     /// Run the command. With a lease, store the result before dropping it.
@@ -58,13 +74,23 @@ pub fn may_wait() -> bool {
     std::env::var_os(ENV_LEASE_HELD).is_none()
 }
 
-pub fn fly(store: &Store, key: &Digest, wait_max: Duration) -> Outcome {
+pub fn fly(store: &Store, remote: Option<&Remote>, key: &Digest, wait_max: Duration) -> Outcome {
     let started = Instant::now();
     let waited = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(record) = store.read(Kind::Results, key) {
         return Outcome::Hit {
             record,
             waited_ms: 0,
+            remote: false,
+        };
+    }
+    if let Some(remote) = remote
+        && let Some(record) = remote_result(store, remote, key)
+    {
+        return Outcome::Hit {
+            record,
+            waited_ms: 0,
+            remote: true,
         };
     }
     if !may_wait() {
@@ -91,6 +117,7 @@ pub fn fly(store: &Store, key: &Digest, wait_max: Duration) -> Outcome {
                     return Outcome::Hit {
                         record,
                         waited_ms: waited(),
+                        remote: false,
                     };
                 }
                 if let Some(record) = shared_failure(store, key, watched) {
@@ -103,8 +130,30 @@ pub fn fly(store: &Store, key: &Digest, wait_max: Duration) -> Outcome {
                 if let Err(error) = write_holder(&file, flight) {
                     eprintln!("nanoci: lease record: {error}");
                 }
+                let remote_lease = match remote {
+                    None => None,
+                    Some(remote) => match fly_remote(store, remote, key, flight, started, wait_max)
+                    {
+                        RemoteStep::Run(lease) => lease,
+                        // Already in the local store; the local flock drops after it is written.
+                        RemoteStep::Hit(record) => {
+                            return Outcome::Hit {
+                                record,
+                                waited_ms: waited(),
+                                remote: true,
+                            };
+                        }
+                        RemoteStep::Failure(record) => {
+                            return Outcome::SharedFailure {
+                                record,
+                                waited_ms: waited(),
+                            };
+                        }
+                    },
+                };
                 return Outcome::Run {
                     lease: Some(Lease {
+                        remote: remote_lease,
                         _file: file,
                         flight,
                     }),
@@ -119,6 +168,7 @@ pub fn fly(store: &Store, key: &Digest, wait_max: Duration) -> Outcome {
                     return Outcome::Hit {
                         record,
                         waited_ms: waited(),
+                        remote: false,
                     };
                 }
                 if started.elapsed() >= wait_max {
@@ -141,6 +191,94 @@ pub fn fly(store: &Store, key: &Digest, wait_max: Duration) -> Outcome {
                     waited_ms: waited(),
                 };
             }
+        }
+    }
+}
+
+enum RemoteStep {
+    Run(Option<RemoteLease>),
+    Hit(Record),
+    Failure(Record),
+}
+
+/// A remote result, copied into the local store.
+fn remote_result(store: &Store, remote: &Remote, key: &Digest) -> Option<Record> {
+    let record = remote.fetch(store, Kind::Results, key, |_| true).ok()??;
+    store.write(Kind::Results, key, &record).ok()?;
+    Some(record)
+}
+
+/// The failure of remote flight `watched`, copied into the local store under the local flight,
+/// so the local waiters on this caller share it too.
+fn remote_failure(
+    store: &Store,
+    remote: &Remote,
+    key: &Digest,
+    watched: u64,
+    flight: u64,
+) -> Option<Record> {
+    let mut record = remote
+        .fetch(store, Kind::Failures, key, |record| {
+            record.flight == watched
+        })
+        .ok()??;
+    record.flight = flight;
+    store.write(Kind::Failures, key, &record).ok()?;
+    Some(record)
+}
+
+/// Called with the local lease held: claim the remote lease, or wait on the machine that has it.
+fn fly_remote(
+    store: &Store,
+    remote: &Remote,
+    key: &Digest,
+    flight: u64,
+    started: Instant,
+    wait_max: Duration,
+) -> RemoteStep {
+    let mut watched: Option<u64> = None;
+    let mut poll_ms = REMOTE_POLL_FIRST_MS;
+    loop {
+        match remote.lease(Verb::Claim, key, flight) {
+            Ok(Answer::Granted { ttl_ms }) => {
+                let lease = RemoteLease::start(remote.clone(), *key, flight, ttl_ms);
+                // The holder elsewhere may have just finished.
+                if let Some(record) = remote_result(store, remote, key) {
+                    return RemoteStep::Hit(record);
+                }
+                if let Some(watched) = watched
+                    && let Some(record) = remote_failure(store, remote, key, watched, flight)
+                {
+                    return RemoteStep::Failure(record);
+                }
+                return RemoteStep::Run(Some(lease));
+            }
+            Ok(Answer::Held { flight: holder, .. }) => {
+                watched = Some(holder);
+                if let Some(record) = remote_result(store, remote, key) {
+                    return RemoteStep::Hit(record);
+                }
+                if let Some(record) = remote_failure(store, remote, key, holder, flight) {
+                    return RemoteStep::Failure(record);
+                }
+                if started.elapsed() >= wait_max {
+                    eprintln!(
+                        "nanoci: waited {} s on another machine's run of this key; running without the remote lease",
+                        started.elapsed().as_secs()
+                    );
+                    return RemoteStep::Run(None);
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(REMOTE_POLL_MAX_MS);
+            }
+            Ok(answer) => {
+                eprintln!(
+                    "nanoci: remote answered a claim with {answer:?}; running without the remote lease"
+                );
+                return RemoteStep::Run(None);
+            }
+            // Unreachable: `Remote` has already warned once.
+            Err(_) => return RemoteStep::Run(None),
         }
     }
 }

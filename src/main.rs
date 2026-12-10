@@ -1,6 +1,9 @@
 mod exec;
 mod flight;
+mod http;
 mod key;
+mod remote;
+mod serve;
 mod sha256;
 mod store;
 
@@ -20,6 +23,8 @@ usage:
   nanoci run [OPTIONS] -- COMMAND [ARG...]   reuse a stored result, or run the command once
   nanoci key [OPTIONS] -- COMMAND [ARG...]   print the cache key and what went into it
   nanoci stats                               count hits, misses and time saved
+  nanoci serve [--listen ADDR] [--lease-ttl-ms N]
+                                             share this store with other machines [127.0.0.1:7979]
 
 options:
   --input PATH        content the command reads (repeatable; default: the whole repository)
@@ -36,6 +41,10 @@ A run that exits 0 is stored under its key and reused by every later run with th
 any worktree that shares the store (NANOCI_STORE, default ~/.nanoci/store). Concurrent runs of
 one key run the command once; the others wait and replay its output and exit status.
 Failures are shared only with the runs that waited on them.
+
+With NANOCI_REMOTE=HOST:PORT naming a `nanoci serve`, results are shared between machines and
+single flight spans them: one machine runs a key, the others wait and replay it. The server has
+no authentication; run it on loopback or a trusted network only.
 ";
 
 struct Options {
@@ -51,11 +60,21 @@ fn main() {
         Some("run") => parse(&args[1..]).map_or_else(usage_error, run),
         Some("key") => parse(&args[1..]).map_or_else(usage_error, print_key),
         Some("stats") => stats(),
+        Some("serve") => {
+            let rest: Option<Vec<String>> = args[1..]
+                .iter()
+                .map(|arg| arg.to_str().map(str::to_string))
+                .collect();
+            rest.map_or_else(
+                || usage_error("serve options must be UTF-8".into()),
+                |rest| serve::serve(&rest),
+            )
+        }
         Some("-h" | "--help" | "help") => {
             print!("{USAGE}");
             0
         }
-        _ => usage_error("expected run, key or stats".into()),
+        _ => usage_error("expected run, key, stats or serve".into()),
     };
     std::process::exit(code);
 }
@@ -160,14 +179,30 @@ fn run(mut options: Options) -> i32 {
     };
     let digest = key.digest;
     let short = key::short(&digest);
+    let remote = remote::Remote::from_env();
     if options.refresh {
         // Concurrent callers then miss and wait on this run instead of reusing the old result.
+        // The remote is not asked, since it holds the old result too; the new one replaces it.
         let _ = fs::remove_file(store.path(Kind::Results, &digest));
     }
-    let outcome = flight::fly(&store, &digest, flight::wait_max());
+    let lookup = if options.refresh {
+        None
+    } else {
+        remote.as_ref()
+    };
+    let outcome = flight::fly(&store, lookup, &digest, flight::wait_max());
     match outcome {
-        Outcome::Hit { record, waited_ms } => {
-            let event = if waited_ms > 0 { "coalesced" } else { "hit" };
+        Outcome::Hit {
+            record,
+            waited_ms,
+            remote: from_remote,
+        } => {
+            let event = match (from_remote, waited_ms > 0) {
+                (true, true) => "remote-coalesced",
+                (true, false) => "remote-hit",
+                (false, true) => "coalesced",
+                (false, false) => "hit",
+            };
             store.log(
                 event,
                 &digest,
@@ -199,13 +234,16 @@ fn run(mut options: Options) -> i32 {
             ));
             record.exit
         }
-        Outcome::Run { lease, waited_ms } => execute(&options, &store, &digest, lease, waited_ms),
+        Outcome::Run { lease, waited_ms } => {
+            execute(&options, &store, remote.as_ref(), &digest, lease, waited_ms)
+        }
     }
 }
 
 fn execute(
     options: &Options,
     store: &Store,
+    remote: Option<&remote::Remote>,
     digest: &sha256::Digest,
     lease: Option<flight::Lease>,
     waited_ms: u64,
@@ -240,6 +278,7 @@ fn execute(
         _ => None,
     };
     let mut stored = false;
+    let mut pushed = false;
     if let Some(kind) = kind {
         let record = Record {
             exit: ran.exit,
@@ -257,6 +296,14 @@ fn execute(
             Ok(()) => stored = true,
             Err(error) => eprintln!("nanoci: storing the result: {error}"),
         }
+        // Before the lease drops, so a waiter on another machine finds it once the lease is free.
+        if stored && let Some(remote) = remote {
+            match remote.push(store, kind, digest, &record) {
+                Ok(()) => pushed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                Err(error) => eprintln!("nanoci: pushing to the remote: {error}"),
+            }
+        }
     }
     let _ = fs::remove_file(&ran.stdout.tmp);
     let _ = fs::remove_file(&ran.stderr.tmp);
@@ -269,7 +316,7 @@ fn execute(
         "ran",
         digest,
         &format!(
-            "exit={} ms={} waited_ms={waited_ms} stored={} leased={}{}",
+            "exit={} ms={} waited_ms={waited_ms} stored={} leased={} remote_leased={} pushed={pushed}{}",
             ran.exit,
             ran.duration_ms,
             if stored {
@@ -284,6 +331,7 @@ fn execute(
                 "no"
             },
             lease.is_some(),
+            lease.as_ref().is_some_and(|lease| lease.remote.is_some()),
             if options.runq.program.is_some() {
                 " runq=1"
             } else {
@@ -291,7 +339,9 @@ fn execute(
             }
         ),
     );
-    let what = if stored && ran.exit == 0 {
+    let what = if stored && ran.exit == 0 && pushed {
+        "stored, pushed"
+    } else if stored && ran.exit == 0 {
         "stored"
     } else if ran.interrupted {
         "interrupted, not stored"
