@@ -496,3 +496,37 @@ fn keying_does_not_write_to_the_repository() {
     }
     assert_eq!(text(&count()), text(&before));
 }
+
+#[test]
+fn report_writes_one_json_line_per_run() {
+    let sandbox = Sandbox::new("report");
+    let repo = sandbox.repo();
+    let report = sandbox.dir.join("report.jsonl");
+    let script = r#"echo run >> "$COUNTER"; echo out"#;
+    for _ in 0..2 {
+        let output = sandbox
+            .command(&repo, &[], script)
+            .env("NANOCI_REPORT", &report)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    let lines: Vec<String> = fs::read_to_string(&report)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("{\"report\":1,\"exit\":0,"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("\"event\":\"ran\""), "{}", lines[0]);
+    assert!(lines[0].contains("\"stored\":true"), "{}", lines[0]);
+    assert!(lines[0].contains("\"key_ms\":"), "{}", lines[0]);
+    assert!(lines[1].contains("\"event\":\"hit\""), "{}", lines[1]);
+    assert!(lines[1].contains("\"replayed_ms\":"), "{}", lines[1]);
+    let key = |line: &str| line.split("\"key\":\"").nth(1).unwrap()[..64].to_string();
+    assert_eq!(key(&lines[0]), key(&lines[1]));
+}

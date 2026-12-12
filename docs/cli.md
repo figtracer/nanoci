@@ -62,5 +62,26 @@ authentication.
 | `NANOCI_RUNQ` | Same as `--runq`. |
 | `NANOCI_WAIT_MAX_SECONDS` | The longest a run waits on another run of its key. Default 1800. |
 | `NANOCI_QUIET` | `1` drops the notes on stderr. |
+| `NANOCI_REPORT` | A file. Each `run` appends one JSON line to it with its outcome; see below. |
 | `NANOCI_LEASE_HELD` | Set by nanoci for the command it runs, so a nested nanoci never waits on its parent. |
 | `RUNQ_SOCKET` | The runq socket that `--runq auto` looks for. |
+
+## `NANOCI_REPORT`
+
+Scripts and benchmarks read this instead of the notes on stderr. Each `nanoci run` appends one
+line, in one write, so concurrent runs never interleave. Fields:
+
+| Field | Meaning |
+|---|---|
+| `report` | Format version, now 1. |
+| `exit` | The exit code nanoci returned. |
+| `wall_ms` | Time of the whole `nanoci run` call, keying and replay included. |
+| `event` | `ran`, `hit`, `coalesced`, `remote-hit`, `remote-coalesced`, `coalesced-failure`, `uncached` or `spawn-failed`. |
+| `key` | The full key, when there is one. |
+| `key_ms` | Time spent computing the key. |
+| `waited_ms` | Time spent waiting on another run of the same key. |
+| `replayed_ms` | For a replay: how long the original run took. |
+| `ran_ms` | For `ran`: how long the command took. |
+| `stored`, `pushed` | For `ran`: whether the result went to the store and the remote. |
+| `reason` | For `ran`, `uncached` and `spawn-failed`: why, in words. |
+

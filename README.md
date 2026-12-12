@@ -4,7 +4,7 @@
 
 **Content-addressed command results for agent swarms.**
 
-[Quick start](#quick-start) | [Results](docs/results.md) | [Commands](docs/cli.md) | [Design](docs/design.md)
+[Quick start](#quick-start) | [Results](docs/results.md) | [Benchmarking](docs/benchmarking.md) | [Commands](docs/cli.md) | [Design](docs/design.md)
 
 </div>
 
@@ -111,8 +111,8 @@ and the remote work, and for what comes next.
 
 ## Documentation
 
-[Commands and environment](docs/cli.md), [results](docs/results.md), [design](docs/design.md)
-and [development](docs/dev.md).
+[Commands and environment](docs/cli.md), [results](docs/results.md),
+[benchmarking](docs/benchmarking.md), [design](docs/design.md) and [development](docs/dev.md).
 
 ## License
 

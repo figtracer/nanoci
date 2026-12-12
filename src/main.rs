@@ -3,6 +3,7 @@ mod flight;
 mod http;
 mod key;
 mod remote;
+mod report;
 mod serve;
 mod sha256;
 mod store;
@@ -57,7 +58,15 @@ struct Options {
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let code = match args.first().and_then(|arg| arg.to_str()) {
-        Some("run") => parse(&args[1..]).map_or_else(usage_error, run),
+        Some("run") => parse(&args[1..]).map_or_else(usage_error, |options| {
+            let start = std::time::Instant::now();
+            let exit = run(options);
+            report::finish(
+                exit,
+                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            exit
+        }),
         Some("key") => parse(&args[1..]).map_or_else(usage_error, print_key),
         Some("stats") => stats(),
         Some("serve") => {
@@ -166,18 +175,28 @@ fn run(mut options: Options) -> i32 {
         Ok(store) => store,
         Err(error) => {
             eprintln!("nanoci: store: {error}; running uncached");
+            report::str("event", "uncached");
+            report::str("reason", format!("store: {error}"));
             return run_uncached(&options, None);
         }
     };
     options.runq.program = exec::resolve_runq(options.runq_choice.as_deref(), &store.tmp());
+    let keying = std::time::Instant::now();
     let key = match key::compute(&cwd, &options.spec, &store.tmp()) {
         Ok(key) => key,
         Err(error) => {
             eprintln!("nanoci: no cache key ({error}); running uncached");
+            report::str("event", "uncached");
+            report::str("reason", format!("no cache key: {error}"));
             return run_uncached(&options, Some(&store));
         }
     };
+    report::num(
+        "key_ms",
+        u64::try_from(keying.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
     let digest = key.digest;
+    report::str("key", sha256::hex(&digest));
     let short = key::short(&digest);
     let remote = remote::Remote::from_env();
     if options.refresh {
@@ -211,6 +230,9 @@ fn run(mut options: Options) -> i32 {
                     record.exit, record.duration_ms
                 ),
             );
+            report::str("event", event);
+            report::num("waited_ms", waited_ms);
+            report::num("replayed_ms", record.duration_ms);
             replay(&store, &record);
             note(&format!(
                 "{event} {short} (exit {}, original run {}{})",
@@ -226,6 +248,9 @@ fn run(mut options: Options) -> i32 {
                 &digest,
                 &format!("exit={} waited_ms={waited_ms}", record.exit),
             );
+            report::str("event", "coalesced-failure");
+            report::num("waited_ms", waited_ms);
+            report::num("replayed_ms", record.duration_ms);
             replay(&store, &record);
             note(&format!(
                 "{short} failed in the run this one waited on (exit {}{}); run again to retry",
@@ -271,6 +296,8 @@ fn execute(
         Ok(ran) => ran,
         Err(error) => {
             eprintln!("nanoci: {}: {error}", line[0].to_string_lossy());
+            report::str("event", "spawn-failed");
+            report::str("reason", error.to_string());
             return if error.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -364,6 +391,12 @@ fn execute(
     } else {
         "failed, not reused"
     };
+    report::str("event", "ran");
+    report::num("waited_ms", waited_ms);
+    report::num("ran_ms", ran.duration_ms);
+    report::flag("stored", stored);
+    report::flag("pushed", pushed);
+    report::str("reason", what);
     note(&format!(
         "ran {short}{via} (exit {}, {}; {what})",
         ran.exit,
