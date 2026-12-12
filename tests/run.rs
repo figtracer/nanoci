@@ -357,3 +357,142 @@ fn outside_a_repository_runs_uncached() {
     assert_eq!(text(&output.stdout), "hi\n");
     assert!(text(&output.stderr).contains("running uncached"));
 }
+
+fn key_of(sandbox: &Sandbox, cwd: &Path, extra: &[&str], argv: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("key")
+        .args(extra)
+        .arg("--")
+        .args(argv)
+        .current_dir(cwd)
+        .env("NANOCI_STORE", sandbox.dir.join("store"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn flagged_files_are_keyed_by_content() {
+    let sandbox = Sandbox::new("flags");
+    let repo = sandbox.repo();
+    sandbox.run(&repo, &[], r#"echo run >> "$COUNTER"; cat lib.txt"#);
+    git(&repo, &["update-index", "--assume-unchanged", "lib.txt"]);
+    fs::write(repo.join("lib.txt"), "two\n").unwrap();
+    let output = sandbox.run(&repo, &[], r#"echo run >> "$COUNTER"; cat lib.txt"#);
+    assert_eq!(
+        text(&output.stdout),
+        "two\n",
+        "assume-unchanged must not hide the edit"
+    );
+    git(&repo, &["update-index", "--no-assume-unchanged", "lib.txt"]);
+    git(
+        &repo,
+        &["update-index", "--skip-worktree", "docs/readme.txt"],
+    );
+    fs::write(repo.join("docs/readme.txt"), "edited\n").unwrap();
+    let output = sandbox.run(&repo, &[], r#"echo run >> "$COUNTER"; cat docs/readme.txt"#);
+    assert_eq!(
+        text(&output.stdout),
+        "edited\n",
+        "skip-worktree must not hide the edit"
+    );
+    assert_eq!(sandbox.count(), 3);
+}
+
+#[test]
+fn edits_inside_a_nested_repository_change_the_key() {
+    let sandbox = Sandbox::new("nested");
+    let repo = sandbox.repo();
+    let nested = repo.join("vendor/dep");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    fs::write(nested.join("f"), "v1\n").unwrap();
+    git(&nested, &["add", "-A"]);
+    git(&nested, &["commit", "-q", "-m", "v1"]);
+    let script = r#"echo run >> "$COUNTER"; cat vendor/dep/f"#;
+    assert_eq!(text(&sandbox.run(&repo, &[], script).stdout), "v1\n");
+    fs::write(nested.join("f"), "v2\n").unwrap();
+    assert_eq!(text(&sandbox.run(&repo, &[], script).stdout), "v2\n");
+    fs::write(nested.join("f"), "v1\n").unwrap();
+    assert_eq!(text(&sandbox.run(&repo, &[], script).stdout), "v1\n");
+    assert_eq!(sandbox.count(), 2, "reverting the edit hits again");
+}
+
+#[test]
+fn an_edit_during_the_run_is_not_stored() {
+    let sandbox = Sandbox::new("during");
+    let repo = sandbox.repo();
+    let script = r#"echo run >> "$COUNTER"; sleep 1; cat lib.txt"#;
+    let child = sandbox
+        .command(&repo, &[], script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while sandbox.count() == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::write(repo.join("lib.txt"), "mutated\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        text(&output.stderr).contains("inputs changed during the run, not stored"),
+        "{}",
+        text(&output.stderr)
+    );
+    fs::write(repo.join("lib.txt"), "one\n").unwrap();
+    let again = sandbox.run(&repo, &[], script);
+    assert_eq!(text(&again.stdout), "one\n");
+    assert_eq!(sandbox.count(), 2);
+}
+
+#[test]
+fn an_ignored_input_file_is_keyed_by_content() {
+    let sandbox = Sandbox::new("ignored-input");
+    let repo = sandbox.repo();
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::write(repo.join("target/config"), "a\n").unwrap();
+    let narrow = ["--input", "target/config"];
+    let first = key_of(&sandbox, &repo, &narrow, &["cat", "target/config"]);
+    fs::write(repo.join("target/config"), "b\n").unwrap();
+    let second = key_of(&sandbox, &repo, &narrow, &["cat", "target/config"]);
+    let head = |output: &Output| text(&output.stdout).lines().next().unwrap().to_string();
+    assert_ne!(head(&first), head(&second));
+    let dir = key_of(&sandbox, &repo, &["--input", "target"], &["true"]);
+    assert!(!dir.status.success());
+    assert!(
+        text(&dir.stderr).contains("directory git ignores"),
+        "{}",
+        text(&dir.stderr)
+    );
+}
+
+#[test]
+fn shell_commands_in_a_cargo_repository_key_the_toolchain() {
+    let sandbox = Sandbox::new("toolchain");
+    let repo = sandbox.repo();
+    let without = text(&key_of(&sandbox, &repo, &[], &["sh", "-c", "true"]).stdout);
+    assert!(!without.contains("\nrustc "), "no Cargo.toml: no toolchain");
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let with = text(&key_of(&sandbox, &repo, &[], &["sh", "-c", "true"]).stdout);
+    assert!(with.contains("\nrustc "), "{with}");
+}
+
+#[test]
+fn keying_does_not_write_to_the_repository() {
+    let sandbox = Sandbox::new("objects");
+    let repo = sandbox.repo();
+    let count = || {
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["count-objects"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let before = count();
+    for round in 0..3 {
+        fs::write(repo.join("untracked.txt"), format!("{round}\n")).unwrap();
+        assert!(key_of(&sandbox, &repo, &[], &["true"]).status.success());
+    }
+    assert_eq!(text(&count()), text(&before));
+}

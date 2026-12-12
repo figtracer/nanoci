@@ -3,7 +3,7 @@
 ```text
 nanoci run [OPTIONS] -- COMMAND [ARG...]   reuse a stored result, or run the command once
 nanoci key [OPTIONS] -- COMMAND [ARG...]   print the cache key and what went into it
-nanoci stats                               count hits, misses and time saved
+nanoci stats                               count hits, misses and time replayed
 nanoci serve [--listen ADDR] [--lease-ttl-ms N]
                                            share this store with other machines
 ```
@@ -12,10 +12,10 @@ nanoci serve [--listen ADDR] [--lease-ttl-ms N]
 
 | Option | Effect |
 | --- | --- |
-| `--input PATH` | Key only this path of the repository (repeatable). Default: the whole repository. A missing path is keyed as absent. |
+| `--input PATH` | Key only this path of the repository (repeatable). Default: the whole repository. A missing path is keyed as absent. A file git ignores is keyed by its bytes; a directory git ignores is refused. |
 | `--env NAME` | Key the value of this environment variable (repeatable). |
 | `--extra TEXT` | Key any other text (repeatable). |
-| `--toolchain auto\|rust\|none` | `auto` keys `rustc -vV` when the command is `cargo`, `rustc`, `rustdoc`, `cargo-nextest` or `clippy-driver`. `rust` always keys it; `none` never does. Default `auto`. |
+| `--toolchain auto\|rust\|none` | `auto` keys `rustc -vV` when the command is `cargo`, `rustc`, `rustdoc`, `cargo-nextest` or `clippy-driver`, or when the repository has a root `Cargo.toml`. `rust` always keys it; `none` never does. Default `auto`. |
 | `--refresh` | Run even when a result is stored, then replace it. Skips the remote lookup and overwrites the remote result. |
 | `--runq PATH\|off\|auto` | Run misses through this runq. `auto` uses `runq` on `PATH` when its broker socket exists. Default `auto`. |
 | `--memory SIZE`, `--cpu-slots N`, `--timeout SECONDS` | Passed to `runq exec`. |
@@ -38,6 +38,7 @@ Outside a git repository, `run` runs the command uncached.
 | `KEY failed in the run this one waited on` | Replayed the failure of the run it waited on. A new call runs again. |
 | `ran KEY (...; stored)` | Ran the command and stored the result. `stored, pushed` when it also went to the remote. |
 | `ran KEY (...; failed, not reused)` | Ran the command; it failed. |
+| `ran KEY (...; inputs changed during the run, not stored)` | Files changed while the command ran, so the result matches neither state. |
 
 Set `NANOCI_QUIET=1` to drop these notes.
 

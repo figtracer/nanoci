@@ -56,12 +56,12 @@ nanoci: ran f2e8312d46f4 (exit 0, 42.6s; stored)
 running 2 tests
 ..
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-nanoci: hit f2e8312d46f4 (exit 0, 42.6s saved)
+nanoci: hit f2e8312d46f4 (exit 0, original run 42.6s)
 
                hit 1
                ran 1
           time run 42.6s
-        time saved 42.6s
+     time replayed 42.6s
 ```
 
 ## Share results between machines
@@ -94,10 +94,12 @@ See [commands](docs/cli.md) for all options and environment variables.
 | --- | :---: |
 | A replay gives the same stdout, stderr and exit status as the stored run | Yes |
 | Tracked and untracked files of the repository are part of the key | Yes |
-| The command line, directory, OS, architecture and Rust toolchain are part of the key | Yes |
+| The command line, directory, OS, architecture and Rust toolchain are part of the key | Yes; the toolchain for cargo and rustc commands, and for any command in a repository with a root `Cargo.toml` |
+| Edits made while the command runs | Detected: the result is not stored |
 | Concurrent runs of one key run once, on one machine | Yes |
 | Concurrent runs of one key run once, across machines (with `NANOCI_REMOTE`) | Yes, while the holder renews its lease |
 | A failure is replayed | Only to the runs that waited on that run |
+| Uncommitted edits in nested repositories and submodules, and files git is told to ignore changes to | Yes |
 | Files outside the repository (global config, system libraries) are part of the key | No: add `--env` or `--extra` |
 | A flaky or nondeterministic command is detected | No |
 | The order of stdout and stderr lines relative to each other is kept | No |

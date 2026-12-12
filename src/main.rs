@@ -22,7 +22,7 @@ nanoci: content-addressed command results for agent swarms, run through runq
 usage:
   nanoci run [OPTIONS] -- COMMAND [ARG...]   reuse a stored result, or run the command once
   nanoci key [OPTIONS] -- COMMAND [ARG...]   print the cache key and what went into it
-  nanoci stats                               count hits, misses and time saved
+  nanoci stats                               count hits, misses and time replayed
   nanoci serve [--listen ADDR] [--lease-ttl-ms N]
                                              share this store with other machines [127.0.0.1:7979]
 
@@ -207,13 +207,13 @@ fn run(mut options: Options) -> i32 {
                 event,
                 &digest,
                 &format!(
-                    "exit={} saved_ms={} waited_ms={waited_ms}",
+                    "exit={} replayed_ms={} waited_ms={waited_ms}",
                     record.exit, record.duration_ms
                 ),
             );
             replay(&store, &record);
             note(&format!(
-                "{event} {short} (exit {}, {} saved{})",
+                "{event} {short} (exit {}, original run {}{})",
                 record.exit,
                 seconds(record.duration_ms),
                 waited_note(waited_ms)
@@ -234,9 +234,15 @@ fn run(mut options: Options) -> i32 {
             ));
             record.exit
         }
-        Outcome::Run { lease, waited_ms } => {
-            execute(&options, &store, remote.as_ref(), &digest, lease, waited_ms)
-        }
+        Outcome::Run { lease, waited_ms } => execute(
+            &options,
+            &store,
+            remote.as_ref(),
+            &cwd,
+            &digest,
+            lease,
+            waited_ms,
+        ),
     }
 }
 
@@ -244,6 +250,7 @@ fn execute(
     options: &Options,
     store: &Store,
     remote: Option<&remote::Remote>,
+    cwd: &std::path::Path,
     digest: &sha256::Digest,
     lease: Option<flight::Lease>,
     waited_ms: u64,
@@ -271,7 +278,12 @@ fn execute(
             };
         }
     };
-    let cacheable = !ran.interrupted && !ran.stdout.overflow && !ran.stderr.overflow;
+    // Inputs edited while the command ran (by another agent, or by the command itself) make the
+    // result belong to neither state, so it is not stored.
+    let unchanged = !ran.interrupted
+        && key::compute(cwd, &options.spec, &store.tmp())
+            .is_ok_and(|after| after.digest == *digest);
+    let cacheable = !ran.interrupted && !ran.stdout.overflow && !ran.stderr.overflow && unchanged;
     let kind = match (cacheable, ran.exit == 0, &lease) {
         (true, true, _) => Some(Kind::Results),
         (true, false, Some(_)) => Some(Kind::Failures),
@@ -345,6 +357,8 @@ fn execute(
         "stored"
     } else if ran.interrupted {
         "interrupted, not stored"
+    } else if !unchanged {
+        "inputs changed during the run, not stored"
     } else if !cacheable {
         "output over the capture limit, not stored"
     } else {
@@ -447,7 +461,10 @@ fn stats() -> i32 {
         };
         *counts.entry(event).or_default() += 1;
         for field in fields {
-            if let Some(value) = field.strip_prefix("saved_ms=") {
+            if let Some(value) = field
+                .strip_prefix("replayed_ms=")
+                .or_else(|| field.strip_prefix("saved_ms="))
+            {
                 saved_ms += value.parse::<u64>().unwrap_or(0);
             }
             if event == "ran"
@@ -462,7 +479,8 @@ fn stats() -> i32 {
         println!("{event:>18} {count}");
     }
     println!("{:>18} {}", "time run", seconds(ran_ms));
-    println!("{:>18} {}", "time saved", seconds(saved_ms));
+    println!("{:>18} {}", "time replayed", seconds(saved_ms));
+    println!("(time replayed is what the original runs took; a warm build may have been faster)");
     0
 }
 

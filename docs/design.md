@@ -23,6 +23,16 @@ The key is the SHA-256 of length-prefixed fields:
 Worktrees with the same content share keys whatever their paths, branches or commits.
 `nanoci key` prints the fields.
 
+The throwaway index drops git's assume-unchanged and skip-worktree flags, so flagged files are
+keyed by their content. A nested repository or checked-out submodule is keyed by its own
+worktree tree, not only by its HEAD commit. An `--input` file that git ignores is keyed by its
+bytes; an ignored directory is refused, since it may be a build directory of any size. Blobs that
+git writes while staging go to `tmp/git-objects` in the store, with the repository's objects as an
+alternate, so keying never writes to the repository.
+
+`run` computes the key again after the command exits. If it changed, files were edited during
+the run (by another agent, or by the command itself), and the result is not stored.
+
 ## Store
 
 `NANOCI_STORE`, default `~/.nanoci/store`:
@@ -94,7 +104,10 @@ runq supervision error, or with more than 256 MiB of output on one stream are ne
   config or system libraries. Add `--env` or `--extra` for what matters.
 - Replay writes stdout, then stderr, so their interleaving is lost. Replayed output includes
   runq's own status lines from the original run.
-- No garbage collection yet.
+- No garbage collection yet, of results or of `tmp/git-objects`.
+- A nested repository with no commit makes `git add` fail, so commands in the outer repository
+  run uncached.
+- A command that writes files git does not ignore changes its own key, so it never stores.
 - Tested on macOS. Linux should work (standard library and flock only) but is not tested.
 
 ## Next

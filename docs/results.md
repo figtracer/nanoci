@@ -12,7 +12,7 @@ Through a live runq broker, with three worktrees of runq sharing one local store
 | A third worktree with an empty `target/` | Replays the result in 0.78 s. |
 | An edit to `src/wire.rs` | New key, not stored, so the command runs. |
 
-`nanoci stats` after these runs: 1 ran, 1 coalesced, 1 hit, 7.3 s run, 14.7 s saved.
+`nanoci stats` after these runs: 1 ran, 1 coalesced, 1 hit, 7.3 s run, 14.7 s replayed.
 
 ## Across machines
 
